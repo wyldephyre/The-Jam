@@ -27,6 +27,8 @@ type Relay = {
 
 const GLOBAL_KEY = "__theJamSsnRelay";
 
+type RelayGlobal = typeof globalThis & { [GLOBAL_KEY]?: Relay };
+
 function messageText(data: unknown): string {
   if (typeof data === "string") return data;
   if (data instanceof ArrayBuffer) return new TextDecoder().decode(data);
@@ -156,18 +158,18 @@ export function createSsnRelay(options: {
 }
 
 export function startSsnRelay(env: Record<string, string | undefined> = process.env): Relay {
-  const previous = (globalThis as Record<string, Relay | undefined>)[GLOBAL_KEY];
+  const previous = (globalThis as RelayGlobal)[GLOBAL_KEY];
   previous?.stop();
   const config = readSsnConfig(env);
   const relay = createSsnRelay({
     config,
     createSocket: (url) => new WebSocket(url) as unknown as SocketLike,
   });
-  (globalThis as Record<string, Relay>)[GLOBAL_KEY] = relay;
+  (globalThis as RelayGlobal)[GLOBAL_KEY] = relay;
   relay.start();
   return relay;
 }
 
 export function getSsnRelay(): Relay | null {
-  return (globalThis as Record<string, Relay | undefined>)[GLOBAL_KEY] ?? null;
+  return (globalThis as RelayGlobal)[GLOBAL_KEY] ?? null;
 }

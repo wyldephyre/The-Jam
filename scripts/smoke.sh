@@ -72,6 +72,19 @@ if grep -q 'SmokeSession1' <<<"$overlay_html"; then
   exit 1
 fi
 
+code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/api/events")
+[[ "$code" == "401" ]]
+
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:${PORT}/api/events/ticket" -H 'content-type: application/json' -d '{}')
+[[ "$code" == "401" ]]
+
+curl -s -D /tmp/the-jam-overlay.hdr -o /tmp/the-jam-overlay.body -m 1 \
+  "http://127.0.0.1:${PORT}/api/overlay/events" || true
+grep -iq 'content-type: text/event-stream' /tmp/the-jam-overlay.hdr
+
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:${PORT}/api/admin/requests/not-a-real-id/reject" -H "x-admin-password: ${ADMIN_PASSWORD}")
+[[ "$code" == "400" ]]
+
 ticket_json=$(curl -sf -X POST "http://127.0.0.1:${PORT}/api/chat/ticket" -H 'content-type: application/json' -H "x-viewer-password: ${VIEWER_PASSWORD}" -d '{}')
 grep -q '"ticket"' <<<"$ticket_json"
 if grep -q 'SmokeSession1\|smoke-ssn-secret' <<<"$ticket_json"; then

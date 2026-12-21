@@ -7,6 +7,7 @@ import {
   deleteSessionByHash,
   getAccountByNameKey,
   getAccountBySessionHash,
+  creditViewerHeartbeat,
   getApprovedRequests,
   getApprovedSongCredits,
   getAllViewers,
@@ -23,7 +24,6 @@ import {
   toPublicAccount,
   toggleViewerRegular,
   updateRequestStatus,
-  upsertViewer,
   type Account,
   type PublicAccount,
   type RequestWithViewer,
@@ -31,7 +31,16 @@ import {
 } from "./db";
 import { searchTracks, addToQueue, getUpcomingTracks, invalidateQueueCache } from "./spotify";
 import { buildOverlayText } from "./overlay-line";
-import { addClient, removeClient, broadcast } from "./sse";
+import {
+  addClient,
+  addOverlayClient,
+  broadcast,
+  broadcastOverlay,
+  issueEventTicket,
+  removeClient,
+  removeOverlayClient,
+  validEventTicket,
+} from "./sse";
 import { chatHub } from "./ssn";
 import { forwardApprovedMessage } from "./ssn-publish";
 import { getSsnRelay, startSsnRelay } from "./ssn-relay";
@@ -85,8 +94,27 @@ declare module "hono" {
 
 const app = new Hono();
 export { app };
-const PORT = parseInt(process.env.PORT || "3000");
-const REGULAR_THRESHOLD = parseInt(process.env.REGULAR_THRESHOLD_MINUTES || "18000", 10);
+
+function readPort(raw: string | undefined): number {
+  const port = Number.parseInt(raw || "3000", 10);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    console.error("FATAL: PORT must be an integer from 1 to 65535.");
+    process.exit(1);
+  }
+  return port;
+}
+
+function readRegularThreshold(raw: string | undefined): number {
+  const minutes = Number.parseInt(raw || "18000", 10);
+  if (!Number.isInteger(minutes) || minutes < 1) {
+    console.error("FATAL: REGULAR_THRESHOLD_MINUTES must be a positive integer.");
+    process.exit(1);
+  }
+  return minutes;
+}
+
+const PORT = readPort(process.env.PORT);
+const REGULAR_THRESHOLD = readRegularThreshold(process.env.REGULAR_THRESHOLD_MINUTES);
 
 function viewerToJson(v: Viewer) {
   return { ...v, is_regular: Boolean(v.is_regular) };
@@ -115,6 +143,8 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const SPOTIFY_TRACK_URI_RE = /^spotify:track:[A-Za-z0-9]{1,64}$/;
 const MAX_MESSAGE = 500;
 const MAX_SONG_FIELD = 200;
+const MAX_SEARCH_QUERY = 200;
+const REQUEST_STATUSES = new Set(["pending", "approved", "rejected"]);
 
 type Body = Record<string, unknown>;
 
@@ -131,6 +161,10 @@ const badBody = (c: Context) => c.json({ error: "Invalid JSON body" }, 400);
 
 function cleanViewerId(v: unknown): string | null {
   return typeof v === "string" && UUID_RE.test(v) ? v.toLowerCase() : null;
+}
+
+function cleanRequestId(v: unknown): string | null {
+  return cleanViewerId(v);
 }
 
 function cleanLine(v: unknown, max: number): string | null {
@@ -207,6 +241,7 @@ const tooMany = (c: Context) => c.json({ error: "Too many attempts. Try again la
 app.get("/api/auth/config", (c) => c.json({ siteGate: siteGateEnabled() }));
 
 app.post("/api/auth/verify", async (c) => {
+  if (!allowAuthAttempt("verify", clientIp(c))) return tooMany(c);
   const body = await readJson(c);
   if (!body) return badBody(c);
   const { password, type } = body;
@@ -291,12 +326,13 @@ app.get("/api/auth/me", (c) => {
 app.post("/api/time/log", accountAuth, (c) => {
   const account = c.get("account");
   const before = getViewer(account.viewerId);
-  const viewer = upsertViewer(account.viewerId, 1, REGULAR_THRESHOLD);
-  const promoted = !!(before && !before.is_regular && viewer.is_regular);
+  const { viewer, credited } = creditViewerHeartbeat(account.viewerId, REGULAR_THRESHOLD, nowSeconds());
+  const promoted = credited && !!(before && !before.is_regular && viewer.is_regular);
   return c.json({
     viewer: viewerToJson(viewer),
     isRegular: Boolean(viewer.is_regular),
     promoted,
+    credited,
   });
 });
 
@@ -313,8 +349,9 @@ app.get("/api/time/viewer/:id", accountAuth, (c) => {
 });
 
 app.get("/api/requests/search", accountAuth, async (c) => {
-  const q = c.req.query("q");
+  const q = (c.req.query("q") ?? "").trim();
   if (!q) return c.json({ error: "Query required" }, 400);
+  if (q.length > MAX_SEARCH_QUERY) return c.json({ error: `Query must be 1-${MAX_SEARCH_QUERY} characters` }, 400);
   try {
     const tracks = await searchTracks(q);
     return c.json({ tracks });
@@ -369,6 +406,7 @@ app.post("/api/requests/submit", accountAuth, async (c) => {
       await addToQueue(spotifyUri);
       setOverlay(`Requested by ${account.displayName}: ${content}${artist ? ` - ${artist}` : ""}`);
       invalidateQueueCache();
+      broadcastOverlay();
     } catch (e) {
       console.error("Failed to add to Spotify queue:", e);
     }
@@ -390,14 +428,21 @@ app.get("/api/requests/approved", accountAuth, (c) => {
 
 app.get("/api/admin/requests", adminAuth, (c) => {
   const status = c.req.query("status");
+  if (status && !REQUEST_STATUSES.has(status)) {
+    return c.json({ error: "status must be pending, approved, or rejected" }, 400);
+  }
   const requests = getRequests(status || undefined);
   return c.json({ requests });
 });
 
 app.post("/api/admin/requests/:id/approve", adminAuth, async (c) => {
-  const id = c.req.param("id");
+  const id = cleanRequestId(c.req.param("id"));
+  if (!id) return c.json({ error: "valid request id required" }, 400);
   const request = getRequest(id);
   if (!request) return c.json({ error: "Request not found" }, 404);
+  if (request.status === "approved") {
+    return c.json({ success: true, request, alreadyApproved: true });
+  }
   updateRequestStatus(id, "approved");
   if (request.type === "song" && request.spotify_uri) {
     try {
@@ -405,6 +450,7 @@ app.post("/api/admin/requests/:id/approve", adminAuth, async (c) => {
       const username = request.viewer?.username || "Anonymous";
       setOverlay(`Requested by ${username}: ${request.content}${request.artist ? ` - ${request.artist}` : ""}`);
       invalidateQueueCache();
+      broadcastOverlay();
     } catch (e) {
       console.error("Failed to add to Spotify queue:", e);
     }
@@ -420,8 +466,12 @@ app.post("/api/admin/requests/:id/approve", adminAuth, async (c) => {
 });
 
 app.post("/api/admin/requests/:id/reject", adminAuth, (c) => {
-  updateRequestStatus(c.req.param("id"), "rejected");
-  return c.json({ success: true });
+  const id = cleanRequestId(c.req.param("id"));
+  if (!id) return c.json({ error: "valid request id required" }, 400);
+  const request = getRequest(id);
+  if (!request) return c.json({ error: "Request not found" }, 404);
+  if (request.status !== "rejected") updateRequestStatus(id, "rejected");
+  return c.json({ success: true, request: { ...request, status: "rejected" } });
 });
 
 app.get("/api/admin/viewers", adminAuth, (c) => {
@@ -430,7 +480,9 @@ app.get("/api/admin/viewers", adminAuth, (c) => {
 });
 
 app.post("/api/admin/viewers/:id/toggle-regular", adminAuth, (c) => {
-  const viewer = toggleViewerRegular(c.req.param("id"));
+  const id = cleanViewerId(c.req.param("id"));
+  if (!id) return c.json({ error: "valid viewer id required" }, 400);
+  const viewer = toggleViewerRegular(id);
   if (!viewer) return c.json({ error: "Viewer not found" }, 404);
   return c.json({ viewer: viewerToJson(viewer) });
 });
@@ -485,23 +537,34 @@ app.get("/api/overlay/current", async (c) => {
   });
 });
 
-app.get("/api/events", (c) => {
+function requestEventsAllowed(c: Context): boolean {
+  if (passwordMatches(c.req.header("x-admin-password"), ADMIN_PASSWORD)) return true;
+  const account = sessionAccount(c);
+  if (account && !account.banned) return true;
+  return validEventTicket(c.req.query("ticket") ?? "");
+}
+
+function sseStream(kind: "request" | "overlay"): Response {
+  let current: ReadableStreamDefaultController | undefined;
+  let keepAlive: ReturnType<typeof setInterval> | undefined;
   const stream = new ReadableStream({
     start(controller) {
-      addClient(controller);
-      const keepAlive = setInterval(() => {
+      current = controller;
+      if (kind === "request") addClient(controller);
+      else addOverlayClient(controller);
+      keepAlive = setInterval(() => {
         try {
           controller.enqueue(new TextEncoder().encode(": keep-alive\n\n"));
         } catch {
-          clearInterval(keepAlive);
+          if (keepAlive) clearInterval(keepAlive);
         }
       }, 30000);
-      (controller as { _keepAlive?: ReturnType<typeof setInterval> })._keepAlive = keepAlive;
     },
-    cancel(controller) {
-      const ka = (controller as { _keepAlive?: ReturnType<typeof setInterval> })._keepAlive;
-      if (ka) clearInterval(ka);
-      removeClient(controller);
+    cancel() {
+      if (keepAlive) clearInterval(keepAlive);
+      if (!current) return;
+      if (kind === "request") removeClient(current);
+      else removeOverlayClient(current);
     },
   });
   return new Response(stream, {
@@ -512,7 +575,28 @@ app.get("/api/events", (c) => {
       "X-Accel-Buffering": "no",
     },
   });
+}
+
+app.post("/api/events/ticket", (c) => {
+  if (passwordMatches(c.req.header("x-admin-password"), ADMIN_PASSWORD)) {
+    return c.json(issueEventTicket());
+  }
+  if (!gateOk(c)) return c.json({ error: "Invalid password" }, 401);
+  const account = sessionAccount(c);
+  if (!account) return c.json({ error: "Login required" }, 401);
+  if (account.banned) {
+    clearSessionCookie(c);
+    return c.json({ error: "This account is disabled" }, 403);
+  }
+  return c.json(issueEventTicket());
 });
+
+app.get("/api/events", (c) => {
+  if (!requestEventsAllowed(c)) return c.json({ error: "Login required" }, 401);
+  return sseStream("request");
+});
+
+app.get("/api/overlay/events", () => sseStream("overlay"));
 
 function chatStatus() {
   return (

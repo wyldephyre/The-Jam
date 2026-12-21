@@ -9,7 +9,7 @@ Single-file Zo site. Stack: Hono + Bun + SQLite + SSE.
 
 API routes all start with /api. Three frontend pages: / (gate), /hub, /admin.
 Auth uses x-viewer-password and x-admin-password headers (env vars).
-Real-time updates are delivered via GET /api/events (SSE).
+Real-time updates are delivered via GET /api/events (SSE). That stream requires a viewer session, the admin password, or a ticket from POST /api/events/ticket. The OBS page uses GET /api/overlay/events, which only signals a refresh.
 
 Live chat is a server-side Social Stream Ninja relay (ssn.ts, ssn-relay.ts).
 SSN_SESSION_ID and SSN_PASSWORD stay on the server. The hub and admin render

@@ -10,6 +10,8 @@ export type Viewer = {
   updated_at: string;
 };
 
+export const HEARTBEAT_MIN_SECONDS = 45;
+
 export type Request = {
   id: string;
   viewer_id: string;
@@ -98,9 +100,13 @@ export function migrateSchema(database: Database) {
       total_minutes INTEGER DEFAULT 0,
       is_regular INTEGER DEFAULT 0,
       created_at TEXT DEFAULT (datetime('now')),
-      updated_at TEXT DEFAULT (datetime('now'))
+      updated_at TEXT DEFAULT (datetime('now')),
+      last_heartbeat_at INTEGER
     )
   `);
+  if (tableExists(database, "viewers") && !tableColumns(database, "viewers").has("last_heartbeat_at")) {
+    database.run("ALTER TABLE viewers ADD COLUMN last_heartbeat_at INTEGER");
+  }
   database.run(`
     CREATE TABLE IF NOT EXISTS requests (
       id TEXT PRIMARY KEY,
@@ -247,15 +253,38 @@ export function getViewer(id: string): Viewer | null {
 export function upsertViewer(id: string, minutesToAdd: number, threshold: number): Viewer {
   db.run("INSERT OR IGNORE INTO viewers (id, total_minutes) VALUES (?, 0)", [id]);
   const before = db.query("SELECT * FROM viewers WHERE id = ?").get(id) as Record<string, unknown>;
-  const newMinutes = (before.total_minutes as number) + minutesToAdd;
-  const shouldBeRegular = newMinutes >= threshold ? 1 : 0;
-  const isRegular = Math.max((before.is_regular as number) ?? 0, shouldBeRegular);
+  const beforeMinutes = (before.total_minutes as number) ?? 0;
+  const newMinutes = beforeMinutes + minutesToAdd;
+  // Auto-promote only when this credit crosses the threshold. A later admin
+  // demote stays in place even if the viewer is already over the minute count.
+  const crossed = beforeMinutes < threshold && newMinutes >= threshold;
+  const isRegular = (before.is_regular as number) || crossed ? 1 : 0;
   db.run(
     "UPDATE viewers SET total_minutes = ?, is_regular = ?, updated_at = datetime('now') WHERE id = ?",
     [newMinutes, isRegular, id]
   );
   const row = db.query("SELECT * FROM viewers WHERE id = ?").get(id) as Record<string, unknown>;
   return rowToViewer(row);
+}
+
+export function creditViewerHeartbeat(
+  id: string,
+  threshold: number,
+  nowSeconds: number,
+  minIntervalSeconds = HEARTBEAT_MIN_SECONDS
+): { viewer: Viewer; credited: boolean } {
+  db.run("INSERT OR IGNORE INTO viewers (id, total_minutes) VALUES (?, 0)", [id]);
+  const before = db.query("SELECT last_heartbeat_at FROM viewers WHERE id = ?").get(id) as
+    | { last_heartbeat_at: number | null }
+    | undefined;
+  const last = before?.last_heartbeat_at ?? null;
+  if (last != null && nowSeconds - last < minIntervalSeconds) {
+    const viewer = getViewer(id);
+    if (!viewer) throw new Error("creditViewerHeartbeat: viewer missing");
+    return { viewer, credited: false };
+  }
+  db.run("UPDATE viewers SET last_heartbeat_at = ? WHERE id = ?", [nowSeconds, id]);
+  return { viewer: upsertViewer(id, 1, threshold), credited: true };
 }
 
 export function setViewerUsername(id: string, username: string): Viewer {
