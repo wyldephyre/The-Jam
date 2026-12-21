@@ -6,7 +6,7 @@ One link for a live stream. Viewers create an account with the name they use in 
 
 - **App:** [Hono](https://hono.dev) on [Bun](https://bun.sh). Pages are server-rendered HTML with a small inline script.
 - **Data:** SQLite (`the-jam.db`) through `bun:sqlite`
-- **Live updates:** Server-Sent Events (`GET /api/events` for requests, `GET /api/chat/stream` for chat)
+- **Live updates:** Server-Sent Events (`GET /api/events` for requests, `GET /api/overlay/events` for the OBS page, `GET /api/chat/stream` for chat)
 - **Host:** a Zo Computer HTTP service. See [docs/DEPLOY-ZO.md](docs/DEPLOY-ZO.md).
 
 The old React/Vite/Express/Supabase layout is gone. `supabase/schema.sql` is kept as a reference only.
@@ -24,6 +24,7 @@ Open `http://localhost:3000`. The process refuses to start if `ADMIN_PASSWORD` i
 
 ```bash
 bun test
+bun run typecheck
 bash scripts/smoke.sh
 ```
 
@@ -70,7 +71,7 @@ Up next: Song A – Artist · Song B – Artist (Requested by Nia) · Song C –
 
 `(Requested by …)` is added only when that Spotify track URI matches an approved Jam song request. Songs queued from Spotify itself have no credit. If Spotify has no active player, or the call fails, that line is left off. The now-playing line still shows. Spotify is read at most once every 12 seconds (`QUEUE_CACHE_MS`), and the cache is dropped when a Jam song is queued so the next read is fresh.
 
-`/overlay` is a transparent page for an OBS browser source. It reloads the text every 12 seconds and when a song request event arrives.
+`/overlay` is a transparent page for an OBS browser source. It reloads the text every 12 seconds and when `/api/overlay/events` says a song was queued. That overlay stream does not include request text.
 
 The refresh token needs `user-read-playback-state` (already used for queueing) and `user-read-currently-playing`. If the up-next line never appears while music is playing, regenerate the token with those scopes.
 

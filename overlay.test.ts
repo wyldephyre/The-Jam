@@ -157,6 +157,9 @@ describe("refresh intervals", () => {
     expect(ADMIN_SCRIPT).toContain("var CHAT_POLL_MS = 5000");
     expect(OVERLAY_SCRIPT).toContain("var OVERLAY_REFRESH_MS = 12000");
     expect(OVERLAY_SCRIPT).toContain("/api/overlay/current");
+    expect(OVERLAY_SCRIPT).toContain("/api/overlay/events");
+    expect(OVERLAY_SCRIPT).not.toContain("/api/events");
     expect(OVERLAY_SCRIPT).not.toContain("session=");
+    expect(ADMIN_SCRIPT).toContain("/api/events/ticket");
   });
 });

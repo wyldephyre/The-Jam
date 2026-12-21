@@ -385,6 +385,7 @@ function readJson(r) {
   es.addEventListener('request', function(e) {
     var req = JSON.parse(e.data);
     if (!req || req.status !== 'approved') return;
+    if (state.approvedRequests.some(function(existing) { return existing.id === req.id; })) return;
     state.approvedRequests = [req].concat(state.approvedRequests).slice(0, 50);
     renderFeed();
   });
@@ -605,8 +606,10 @@ function formatDate(s) { return new Date(s).toLocaleString(); }
         if (state.actionLoading === id) return;
         state.actionLoading = id;
         btn.disabled = true;
-        fetch('/api/admin/requests/' + id + '/approve', { method: 'POST', headers: getAdminHeaders() }).then(function(r) { return r.json(); }).then(function(data) {
-          state.requests = state.requests.map(function(r) { return r.id === id ? data.request : r; });
+        fetch('/api/admin/requests/' + id + '/approve', { method: 'POST', headers: getAdminHeaders() }).then(function(r) { return r.json().then(function(data) { return { ok: r.ok, data: data }; }); }).then(function(res) {
+          if (res.ok && res.data.request) {
+            state.requests = state.requests.map(function(r) { return r.id === id ? res.data.request : r; });
+          }
           loadData();
         }).finally(function() { state.actionLoading = null; });
       };
@@ -742,11 +745,16 @@ function formatDate(s) { return new Date(s).toLocaleString(); }
       loadData();
     };
   });
-  var es = new EventSource('/api/events');
-  es.addEventListener('request', function() {
-    if (state.activeTab === 'pending') refreshPending();
-    else if (state.activeTab !== 'viewers' && state.activeTab !== 'accounts' && state.activeTab !== 'chat') loadData();
-  });
+  fetch('/api/events/ticket', { method: 'POST', headers: getAdminHeaders() }).then(function(r) {
+    if (!r.ok) throw new Error('ticket');
+    return r.json();
+  }).then(function(data) {
+    var es = new EventSource('/api/events?ticket=' + encodeURIComponent(data.ticket));
+    es.addEventListener('request', function() {
+      if (state.activeTab === 'pending') refreshPending();
+      else if (state.activeTab !== 'viewers' && state.activeTab !== 'accounts' && state.activeTab !== 'chat') loadData();
+    });
+  }).catch(function() {});
   setInterval(function() {
     if (document.visibilityState === 'hidden') return;
     refreshPending();
@@ -955,11 +963,6 @@ export const OVERLAY_SCRIPT = `
   document.addEventListener('visibilitychange', function() {
     if (document.visibilityState === 'visible') refresh();
   });
-  var es = new EventSource('/api/events');
-  es.addEventListener('request', function(e) {
-    try {
-      var req = JSON.parse(e.data);
-      if (req && req.type === 'song') refresh();
-    } catch (err) { refresh(); }
-  });
+  var es = new EventSource('/api/overlay/events');
+  es.addEventListener('overlay', function() { refresh(); });
 })();`;

@@ -13,7 +13,7 @@ process.env.VIEWER_PASSWORD = "test-viewer-password";
 process.env.COOKIE_SECURE = "0";
 process.env.SSN_SESSION_ID = "";
 
-const { db, migrateSchema, setOverlay } = await import("./db");
+const { creditViewerHeartbeat, db, migrateSchema, setOverlay, toggleViewerRegular } = await import("./db");
 const { app } = await import("./index.tsx");
 const { authPolicy, cleanDisplayName, hashSessionToken, resetAuthRateLimits } = await import("./auth");
 const { resetQueueCacheForTests } = await import("./spotify");
@@ -316,6 +316,8 @@ describe("viewer accounts", () => {
     expect(viewer).toEqual({ username: "oldname", total_minutes: 12 });
     const tables = database.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('users', 'sessions')").all();
     expect(tables).toHaveLength(2);
+    const columns = database.query("PRAGMA table_info(viewers)").all() as { name: string }[];
+    expect(columns.some((column) => column.name === "last_heartbeat_at")).toBe(true);
     database.close();
   });
 
@@ -362,5 +364,102 @@ describe("viewer accounts", () => {
       resetQueueCacheForTests();
       setOverlay("");
     }
+  });
+
+  test("anonymous clients cannot read request events, and reject/approve validate ids", async () => {
+    const anon = await app.request("/api/events");
+    expect(anon.status).toBe(401);
+    const ticketAnon = await app.request("/api/events/ticket", { method: "POST" });
+    expect(ticketAnon.status).toBe(401);
+
+    const overlay = await app.request("/api/overlay/events");
+    expect(overlay.status).toBe(200);
+    expect(overlay.headers.get("content-type") ?? "").toContain("text/event-stream");
+    await overlay.body?.cancel();
+
+    const badReject = await app.request("/api/admin/requests/not-a-real-id/reject", {
+      method: "POST",
+      headers: { "x-admin-password": ADMIN },
+    });
+    expect(badReject.status).toBe(400);
+    const missingReject = await app.request(`/api/admin/requests/${crypto.randomUUID()}/reject`, {
+      method: "POST",
+      headers: { "x-admin-password": ADMIN },
+    });
+    expect(missingReject.status).toBe(404);
+
+    const created = await signup("EventFan", "twitch");
+    const submit = await app.request("/api/requests/submit", {
+      method: "POST",
+      headers: jsonHeaders({ cookie: created.cookie }),
+      body: JSON.stringify({ type: "message", content: "private pending line" }),
+    });
+    expect(submit.status).toBe(200);
+    const requestId = (await submit.json()).request.id as string;
+
+    const authed = await app.request("/api/events", { headers: { cookie: created.cookie } });
+    expect(authed.status).toBe(200);
+    await authed.body?.cancel();
+
+    const ticketRes = await app.request("/api/events/ticket", {
+      method: "POST",
+      headers: { "x-admin-password": ADMIN },
+    });
+    expect(ticketRes.status).toBe(200);
+    const ticket = (await ticketRes.json()).ticket as string;
+    const ticketed = await app.request(`/api/events?ticket=${ticket}`);
+    expect(ticketed.status).toBe(200);
+    await ticketed.body?.cancel();
+
+    const approve = await app.request(`/api/admin/requests/${requestId}/approve`, {
+      method: "POST",
+      headers: { "x-admin-password": ADMIN },
+    });
+    expect(approve.status).toBe(200);
+    const again = await app.request(`/api/admin/requests/${requestId}/approve`, {
+      method: "POST",
+      headers: { "x-admin-password": ADMIN },
+    });
+    expect(again.status).toBe(200);
+    expect((await again.json()).alreadyApproved).toBe(true);
+  });
+
+  test("heartbeats cannot be farmed and an admin demote stays in place", async () => {
+    const created = await signup("TimeFan", "youtube");
+    const first = await app.request("/api/time/log", {
+      method: "POST",
+      headers: jsonHeaders({ cookie: created.cookie }),
+      body: "{}",
+    });
+    expect(first.status).toBe(200);
+    const firstBody = await first.json();
+    expect(firstBody.viewer.total_minutes).toBe(1);
+    expect(firstBody.credited).toBe(true);
+
+    const second = await app.request("/api/time/log", {
+      method: "POST",
+      headers: jsonHeaders({ cookie: created.cookie }),
+      body: "{}",
+    });
+    const secondBody = await second.json();
+    expect(secondBody.viewer.total_minutes).toBe(1);
+    expect(secondBody.credited).toBe(false);
+
+    const id = crypto.randomUUID();
+    const promoted = creditViewerHeartbeat(id, 1, 1_000);
+    expect(promoted.viewer.is_regular).toBe(1);
+    toggleViewerRegular(id);
+    const afterDemote = creditViewerHeartbeat(id, 1, 1_100);
+    expect(afterDemote.credited).toBe(true);
+    expect(afterDemote.viewer.total_minutes).toBe(2);
+    expect(afterDemote.viewer.is_regular).toBe(0);
+  });
+
+  test("search rejects an oversized query", async () => {
+    const created = await signup("SearchFan", "x");
+    const res = await app.request(`/api/requests/search?q=${"a".repeat(201)}`, {
+      headers: jsonHeaders({ cookie: created.cookie }),
+    });
+    expect(res.status).toBe(400);
   });
 });

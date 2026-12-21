@@ -98,13 +98,13 @@ export function clientIp(c: Context): string {
   return "local";
 }
 
-export function allowAuthAttempt(kind: "login" | "signup", ip: string, now = Date.now()): boolean {
+export function allowAuthAttempt(kind: "login" | "signup" | "verify", ip: string, now = Date.now()): boolean {
   if (buckets.size > 5000) {
     for (const [key, bucket] of buckets) {
       if (now >= bucket.resetAt) buckets.delete(key);
     }
   }
-  const limit = kind === "login" ? authPolicy.loginLimit : authPolicy.signupLimit;
+  const limit = kind === "signup" ? authPolicy.signupLimit : authPolicy.loginLimit;
   const key = `${kind}:${ip}`;
   const existing = buckets.get(key);
   if (!existing || now >= existing.resetAt) {
